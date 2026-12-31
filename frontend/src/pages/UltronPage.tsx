@@ -90,8 +90,9 @@ export type Settings = {
   replyStyle: 'short' | 'detailed';
   callMe: string;
   creator: string; // used only on this PC, never sent to the cloud model
-  autoListen: boolean; // start listening automatically without pressing Space
+  autoListen: boolean; // start listening automatically so saying "Ultron" wakes it
   wakeWord: boolean;
+  holdToTalk: boolean; // hold Space to speak (push-to-talk)
   sensitivity: number; // 1 (noisy room) .. 5 (quiet room)
   pauseMs: number; // silence that ends your sentence
   bargeIn: boolean; // talking while Ultron speaks interrupts it
@@ -101,18 +102,19 @@ export type Settings = {
 
 const DEFAULTS: Settings = {
   accent: 'ultron',
-  ears: 'browser',
+  ears: 'whisper',
   lang: 'en-IN',
-  engine: 'ultron',
+  engine: 'browser',
   browserVoice: '',
   kokoroVoice: 'bm_george',
   rate: 1.05,
-  model: 'ultron-free',
+  model: 'qwen3.5:2b',
   replyStyle: 'short',
   callMe: 'sir',
   creator: '',
-  autoListen: false,
-  wakeWord: false,
+  autoListen: true,
+  wakeWord: true,
+  holdToTalk: true,
   sensitivity: 3,
   pauseMs: 1600,
   bargeIn: true,
@@ -615,7 +617,16 @@ export function UltronPage() {
   const runIdRef = useRef(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const recogRef = useRef<any>(null);
-  const heardRef = useRef<(said: string) => void>(() => {});
+  const heardRef = useRef<(said: string, skipWake?: boolean) => void>(() => {});
+  const pttCommitRef = useRef<(() => void) | null>(null);
+  const spaceHeldRef = useRef(false);
+  const pttTurnRef = useRef(false);
+  const pttStartedMicRef = useRef(false);
+  const stopMicRef = useRef<() => void>(() => {});
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [micLive, setMicLive] = useState(false);
+  const [micPerm, setMicPerm] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
+  const [micError, setMicError] = useState('');
   const awakeRef = useRef(0); // follow-ups skip the wake word until this time
   const spokenRef = useRef(''); // reply currently being spoken (echo filter)
   const spokeAtRef = useRef(0); // when Ultron last finished speaking
@@ -727,6 +738,7 @@ export function UltronPage() {
   const stopRecorder = useCallback(
     () =>
       new Promise<Blob | null>((resolve) => {
+        pttCommitRef.current = null;
         recogRef.current?.abort();
         recogRef.current = null;
         const rec = recorderRef.current;
@@ -811,8 +823,11 @@ export function UltronPage() {
     let retryMs = 0;
     let timer: number | undefined;
     let uttFrom = -1; // where this sentence starts in the mic ring buffer
-    const commit = () => {
+    const commit = (fromPtt = false) => {
+      window.clearTimeout(timer);
       timer = undefined;
+      const usePtt = fromPtt || pttTurnRef.current;
+      pttTurnRef.current = false;
       const said = stripEcho(`${final} ${interim}`.replace(/\s+/g, ' ').trim());
       final = '';
       interim = '';
@@ -820,11 +835,17 @@ export function UltronPage() {
       const ring = pcmRef.current;
       const from = uttFrom;
       uttFrom = -1;
-      if (!said || isEcho(said)) return;
+      if (!said || isEcho(said)) {
+        if (!settingsRef.current.autoListen && !spaceHeldRef.current && pttStartedMicRef.current) {
+          pttStartedMicRef.current = false;
+          stopMicRef.current();
+        }
+        return;
+      }
       // Short phrases ("yes", "send", "Ultron") are checked too; only stop words
       // skip the check (stopping is harmless). Clips the server can't judge
       // (voice_id.MIN_SECONDS) pass there, except while a yes is pending.
-      if (STOP_WORDS.test(said)) return heardRef.current(said);
+      if (STOP_WORDS.test(said)) return heardRef.current(said, usePtt);
       // Only the owner's voice gets answered (a no-op until a voice is learned).
       // No mic audio for this sentence still asks the server (#81).
       const check =
@@ -832,9 +853,10 @@ export function UltronPage() {
           ? isOwnerVoice(ring, from, ring.pos - ring.rate * (settingsRef.current.pauseMs / 1000 - 0.3))
           : checkNoAudio();
       void check.then((v) =>
-        v.owner ? heardRef.current(said) : setLog((l) => [...l, { role: 'system', text: ignoredNote(said, v) }]),
+        v.owner ? heardRef.current(said, usePtt) : setLog((l) => [...l, { role: 'system', text: ignoredNote(said, v) }]),
       );
     };
+    pttCommitRef.current = () => commit(true);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onresult = (e: any) => {
       const ring = pcmRef.current;
@@ -861,7 +883,9 @@ export function UltronPage() {
       const p = phaseRef.current;
       if (shouldBargeIn(p, live, spokenRef.current, settingsRef.current.bargeIn)) bargeRef.current();
       window.clearTimeout(timer);
-      timer = window.setTimeout(commit, settingsRef.current.pauseMs);
+      if (!spaceHeldRef.current) {
+        timer = window.setTimeout(() => commit(false), settingsRef.current.pauseMs);
+      }
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onerror = (e: any) => {
@@ -881,7 +905,10 @@ export function UltronPage() {
       }
     };
     r.onend = () => {
-      if (recogRef.current === r) recogRef.current = null;
+      if (recogRef.current === r) {
+        recogRef.current = null;
+        pttCommitRef.current = null;
+      }
       if (!streamRef.current) {
         window.clearTimeout(timer);
         setHeardLive('');
@@ -935,6 +962,10 @@ export function UltronPage() {
       return;
     }
     if (!streamRef.current) return go('idle');
+    if (!settingsRef.current.autoListen && !spaceHeldRef.current && pttStartedMicRef.current) {
+      pttStartedMicRef.current = false;
+      return stopMicRef.current();
+    }
     go('listening');
     if (settingsRef.current.ears === 'whisper' || !startRecognition()) startRecorder();
   }, [go, startRecognition, startRecorder]);
@@ -1380,7 +1411,7 @@ export function UltronPage() {
 
   /** Shared by both ears: filter noise, apply the wake word, then answer. */
   const handleHeard = useCallback(
-    async (raw: string) => {
+    async (raw: string, skipWake = false) => {
       let said = raw.trim();
       console.info('[ultron] heard:', JSON.stringify(said));
       // Always listening: speaking over Ultron interrupts it (echo of its own
@@ -1399,7 +1430,7 @@ export function UltronPage() {
       };
       // Whisper hallucinates short filler on near-silence; ignore it.
       if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
-      if (settingsRef.current.wakeWord) {
+      if (!skipWake && settingsRef.current.wakeWord) {
         // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
         const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
         // Only the first question needs the wake word; follow-ups within
@@ -1407,19 +1438,27 @@ export function UltronPage() {
         const awake = Date.now() < awakeRef.current;
         if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
         if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '');
+        if (!said) {
+          // Calling just "Ultron" wakes it right up into follow-up listening without hitting the LLM.
+          awakeRef.current = Date.now() + FOLLOW_UP_MS;
+          setAwakeUntil(awakeRef.current);
+          return resume();
+        }
       }
       await respond(said, true);
     },
     [interrupt, orbBeat, respond, resume],
   );
-  heardRef.current = (said) => void handleHeard(said);
+  heardRef.current = (said, skipWake = false) => void handleHeard(said, skipWake);
   bargeRef.current = () => {
     interrupt();
     resume();
   };
 
-  const finishUtterance = useCallback(async () => {
+  const finishUtterance = useCallback(async (fromPtt = false) => {
+    const skipWake = fromPtt || pttTurnRef.current;
+    pttTurnRef.current = false;
     go('thinking');
     const blob = await stopRecorder();
     console.info('[ultron] utterance recorded:', blob?.size ?? 0, 'bytes');
@@ -1432,7 +1471,7 @@ export function UltronPage() {
         say({ role: 'system', text: ignoredNote(said, owner) });
         return resume();
       }
-      await handleHeard(text || '');
+      await handleHeard(text || '', skipWake);
     } catch (e) {
       orbBeat('errorAt');
       say({ role: 'system', text: `Didn't catch that: ${(e as Error).message}` });
@@ -1442,6 +1481,7 @@ export function UltronPage() {
 
   // ---------------------------------------------------------------- session
   const startMic = useCallback(async () => {
+    setMicError('');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -1476,27 +1516,64 @@ export function UltronPage() {
       pcmRef.current?.stop();
       pcmRef.current = ring;
       streamRef.current = stream;
+      setMicLive(true);
+      setMicPerm('granted');
+      setMicError('');
       micAnalyserRef.current = mic;
       vadRef.current.floor = 0.01;
       // Say so now rather than on the next 4 s poll: until the server knows, the
       // desktop app's own mic may take this same sentence and answer it twice (#227).
       pollRef.current?.();
+      if (pttStartedMicRef.current && !spaceHeldRef.current) {
+        pttStartedMicRef.current = false;
+        pttTurnRef.current = false;
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        setMicLive(false);
+        ring.stop();
+        pcmRef.current = null;
+        micAnalyserRef.current = null;
+        return;
+      }
       if (phaseRef.current === 'idle') resume();
     } catch (e) {
+      const err = e as Error;
+      console.warn('[ultron] startMic failed:', err?.name, err?.message);
+      spaceHeldRef.current = false;
+      setSpaceHeld(false);
+      pttTurnRef.current = false;
+      pttStartedMicRef.current = false;
+      setMicLive(false);
+      let msg = `Microphone unavailable: ${err?.message || String(e)}`;
+      if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        msg = 'No microphone detected on this PC. Plug in a mic or headset (or enable one in Windows Sound Settings), then click Retry.';
+      } else if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        setMicPerm('denied');
+        msg = 'Microphone is blocked in Chrome — allow Microphone in the address bar, then click Retry.';
+      } else if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
+        msg = 'Your microphone is busy in another app. Close the other app and click Retry.';
+      }
+      setMicError(msg);
       orbBeat('errorAt');
-      say({ role: 'system', text: `Microphone unavailable: ${(e as Error).message}` });
+      say({ role: 'system', text: msg });
     }
   }, [orbBeat, resume, say]);
 
   const stopMic = useCallback(() => {
+    spaceHeldRef.current = false;
+    setSpaceHeld(false);
+    pttTurnRef.current = false;
+    pttStartedMicRef.current = false;
     void stopRecorder();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    setMicLive(false);
     pcmRef.current?.stop();
     pcmRef.current = null;
     micAnalyserRef.current = null;
     if (phaseRef.current === 'listening') go('idle');
   }, [go, stopRecorder]);
+  stopMicRef.current = stopMic;
 
   const shutdown = useCallback(() => {
     interrupt();
@@ -1561,11 +1638,44 @@ export function UltronPage() {
   );
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
+    const releaseSpace = () => {
+      if (!spaceHeldRef.current) return;
+      spaceHeldRef.current = false;
+      setSpaceHeld(false);
+      if (recogRef.current && pttCommitRef.current) {
+        pttCommitRef.current();
+      } else if (recorderRef.current) {
+        void finishUtterance(true);
+      } else if (!settingsRef.current.autoListen && pttStartedMicRef.current) {
+        pttStartedMicRef.current = false;
+        pttTurnRef.current = false;
+        stopMic();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select, .jv-tools, .jv-toolbtn');
-      if (e.code === 'Space' && !typing) {
+      if (e.code === 'Space' && !typing && settingsRef.current.holdToTalk && !onPhone()) {
         e.preventDefault();
-        onCore();
+        if (e.repeat || spaceHeldRef.current) return;
+        spaceHeldRef.current = true;
+        setSpaceHeld(true);
+        pttTurnRef.current = true;
+        if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
+          interrupt();
+        }
+        if (!streamRef.current) {
+          pttStartedMicRef.current = true;
+          void startMic();
+        } else {
+          pttStartedMicRef.current = false;
+          if (phaseRef.current !== 'listening') {
+            resume();
+          } else if (recorderRef.current && !vadRef.current.speech) {
+            void stopRecorder().then(() => {
+              if (spaceHeldRef.current && phaseRef.current === 'listening') startRecorder();
+            });
+          }
+        }
       } else if (e.key === 'Escape') {
         if (toolsOpen) {
           setToolMenu(false);
@@ -1578,9 +1688,21 @@ export function UltronPage() {
         }
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [actions, draft, navigate, onCore, showSettings, shutdown, toolsOpen]);
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && spaceHeldRef.current) {
+        e.preventDefault();
+        releaseSpace();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseSpace);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseSpace);
+    };
+  }, [actions, draft, finishUtterance, interrupt, navigate, resume, showSettings, shutdown, startMic, startRecorder, stopMic, stopRecorder, toolsOpen]);
 
   useEffect(() => () => shutdown(), [shutdown]);
   // The setup's sentences start with "Ultron": don't answer them.
@@ -1632,6 +1754,40 @@ export function UltronPage() {
       void startMic();
     }
   }, [settings.autoListen, tour, startMic]);
+
+  // Track browser microphone permission & device changes so the HUD guides the user after opening localhost.
+  useEffect(() => {
+    if (onPhone()) return;
+    let active = true;
+    let status: PermissionStatus | null = null;
+    const sync = () => {
+      if (!active || !status) return;
+      setMicPerm(status.state);
+      if (status.state === 'granted' && settingsRef.current.autoListen && !streamRef.current && tourRef.current === null) {
+        void startMic();
+      }
+    };
+    navigator.permissions
+      ?.query({ name: 'microphone' as PermissionName })
+      .then((s) => {
+        if (!active) return;
+        status = s;
+        s.onchange = sync;
+        sync();
+      })
+      .catch(() => undefined);
+    const onDevices = () => {
+      if (active && settingsRef.current.autoListen && !streamRef.current && tourRef.current === null) {
+        void startMic();
+      }
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDevices);
+    return () => {
+      active = false;
+      if (status) status.onchange = null;
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDevices);
+    };
+  }, [startMic]);
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
@@ -1694,9 +1850,9 @@ export function UltronPage() {
           v.aboveSince = 0;
           if (!v.belowSince) v.belowSince = t;
         }
-        if (v.speech && ((v.belowSince && t - v.belowSince > settingsRef.current.pauseMs) || t - v.speechStart > MAX_UTTERANCE_MS)) {
+        if (!spaceHeldRef.current && v.speech && ((v.belowSince && t - v.belowSince > settingsRef.current.pauseMs) || t - v.speechStart > MAX_UTTERANCE_MS)) {
           void finishUtterance();
-        } else if (!v.speech && t - v.recStart > IDLE_RECORDER_RESET_MS) {
+        } else if (!spaceHeldRef.current && !v.speech && t - v.recStart > IDLE_RECORDER_RESET_MS) {
           void stopRecorder().then(() => phaseRef.current === 'listening' && startRecorder());
         }
       }
@@ -1779,11 +1935,13 @@ export function UltronPage() {
   const statusText = {
     idle: 'Standby',
     listening:
-      settings.wakeWord && now.getTime() >= awakeUntil
-        ? 'Listening for “Ultron”'
-        : settings.wakeWord
-          ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
-          : 'Listening',
+      spaceHeld
+        ? 'Listening (Space held)'
+        : settings.wakeWord && now.getTime() >= awakeUntil
+          ? 'Listening for “Ultron”'
+          : settings.wakeWord
+            ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
+            : 'Listening',
     thinking: 'Processing',
     speaking: 'Speaking',
   }[phase];
@@ -1820,8 +1978,7 @@ export function UltronPage() {
       {/* Credit on every launch and in every screen recording */}
       <div className="jv-splash" aria-hidden>
         <div className="jv-brand">U·L·T·R·O·N</div>
-        <div className="jv-sub">Open Ultron · by Nitish</div>
-        <div className="jv-sub jv-url">{REPO}</div>
+        <div className="jv-sub">Made by Chandrasekhar</div>
       </div>
 
       {onPhone() ? (
@@ -1897,9 +2054,9 @@ export function UltronPage() {
           <div className="jv-sub">
             {link === 'pc' ? 'Neural interface · online' : link === 'synced' ? 'Phone · linked to PC' : 'Phone · standalone'}
           </div>
-          <a className="jv-credit" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
-            Open Ultron · {REPO}
-          </a>
+          <div className="jv-credit">
+            Made by Chandrasekhar
+          </div>
           {brain && (
             <div className="jv-deps" aria-label="Connections" title={healthTitle(brain)}>
               <span className={brain.ok ? 'ok' : 'bad'}>Brain: {brainName(brain)}</span>
@@ -1978,7 +2135,7 @@ export function UltronPage() {
           </button>
           <div className="jv-body" inert={folded.log}>
           <div ref={logRef} className="jv-log-body" aria-live="polite">
-            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">{transcriptStandbyHint(!!settings.autoListen, !!settings.wakeWord)}</p>}
+            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">{transcriptStandbyHint(!!settings.autoListen, !!settings.wakeWord, !!settings.holdToTalk)}</p>}
             {log.map((l, i) => (l.role !== 'system' || isIgnoredNote(l.text)) && (
               <p key={i} className={`jv-line jv-${l.role}`}>
                 <b>{l.role === 'user' ? 'You' : l.role === 'ultron' ? 'Ultron' : 'System'}</b>
@@ -2013,7 +2170,7 @@ export function UltronPage() {
           </div>
           <div className="jv-mode-pills">
             {!onPhone() && (
-              <Tip text="Hands-free mode: start listening automatically without pressing Space.">
+              <Tip text="Hands-free mode: stay listening automatically so you can just say “Ultron” without holding Space.">
                 <button
                   className={`jv-vis-pill ${settings.autoListen ? 'jv-on' : ''}`}
                   onClick={() => toggleHandsFree(!settings.autoListen)}
@@ -2041,6 +2198,19 @@ export function UltronPage() {
             )}
           </div>
           <p className="jv-live" aria-live="polite">{heardLive && `“${heardLive}”`}</p>
+          {!onPhone() && !micLive && (micError || micPerm === 'prompt' || micPerm === 'denied') && (
+            <div className="jv-mic-prompt" role="status">
+              <span>
+                {micError ||
+                  (micPerm === 'denied'
+                    ? 'Microphone is blocked in Chrome — allow Microphone in the address bar, then click Retry.'
+                    : 'Enable your microphone so Ultron can listen when you say “Ultron”.')}
+              </span>
+              <button type="button" className="jv-vis-pill jv-on" onClick={() => void startMic()}>
+                <Mic size={15} aria-hidden /> {micError || micPerm === 'denied' ? 'Retry' : 'Enable microphone'}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="jv-right">
@@ -2199,7 +2369,7 @@ export function UltronPage() {
       </main>
 
       <form className="jv-bar" onSubmit={sendTyped}>
-        <Tip text={listening ? 'Stop listening' : 'Start listening (Space)'}>
+        <Tip text={listening ? 'Stop listening' : settings.holdToTalk ? 'Click to listen, or hold Space to speak' : 'Start listening'}>
           <button type="button" className={`jv-mic ${listening ? 'on' : ''}`} onClick={onCore} aria-label={listening ? 'Stop listening' : 'Start listening'}>
             {phase === 'speaking' || phase === 'thinking' ? <Square size={18} /> : listening ? <Mic size={20} /> : <MicOff size={20} />}
           </button>
@@ -2552,16 +2722,22 @@ export function UltronPage() {
             </label>
 
             <label className="jv-check">
-              <Tip text="Ultron starts listening on its own after each reply, without pressing Space or the mic button.">
-                <input type="checkbox" checked={!!settings.autoListen} onChange={(e) => toggleHandsFree(e.target.checked)} />
+              <Tip text="Hold Space while speaking and release to send. Turn off to disable the Space shortcut.">
+                <input type="checkbox" checked={!!settings.holdToTalk} onChange={(e) => update({ holdToTalk: e.target.checked })} />
               </Tip>
-              <span>Hands-free (start listening automatically without pressing Space)</span>
+              <span>Hold Space to speak (push-to-talk)</span>
             </label>
             <label className="jv-check">
-              <Tip text="Only start listening when you say “Ultron”. Follow-up questions within 30 seconds don’t need it again.">
+              <Tip text="Ultron stays listening automatically so you can just say “Ultron” without holding Space.">
+                <input type="checkbox" checked={!!settings.autoListen} onChange={(e) => toggleHandsFree(e.target.checked)} />
+              </Tip>
+              <span>Hands-free (stay listening automatically)</span>
+            </label>
+            <label className="jv-check">
+              <Tip text="Directly say “Ultron” and he will listen (follow-ups within 30 seconds don’t need it again).">
                 <input type="checkbox" checked={settings.wakeWord} onChange={(e) => update({ wakeWord: e.target.checked })} />
               </Tip>
-              <span>Say “Ultron” to start (follow-ups within 30 s don’t need it)</span>
+              <span>Say “Ultron” to listen (follow-ups within 30 s don’t need it)</span>
             </label>
 
             <fieldset>
@@ -2870,6 +3046,8 @@ const CSS = `
 .jv-vis-pill{display:inline-flex;align-items:center;gap:8px;padding:9px 18px;border-radius:999px;border:1px solid var(--acc);
   background:rgba(0,0,0,.45);color:#fff;font:600 13px/1 inherit;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
 .jv-vis-pill:hover,.jv-vis-pill.jv-on{background:var(--acc);box-shadow:0 0 18px var(--acc)}
+.jv-mic-prompt{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;padding:8px 14px;border-radius:14px;border:1px solid color-mix(in srgb,var(--acc) 55%,transparent);background:rgba(0,0,0,.55);font-size:13px;color:var(--text)}
+.jv-mic-prompt .jv-vis-pill{padding:7px 14px;font-size:12px}
 .jv-icon-on{color:#fff;background:var(--acc)}
 .jv-vision-full{background:transparent}
 .jv-vision-full .jv-grid,.jv-vision-full .jv-humanoid{display:none}

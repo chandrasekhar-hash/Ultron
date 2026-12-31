@@ -24,14 +24,25 @@ export function shouldAutoStartMic({
 }
 
 /**
- * Standby hint shown in the empty transcript area so new users know how to
- * talk either by hotkey/orb or with Hands-free enabled.
+ * Standby hint shown in the empty transcript area so users know how to talk
+ * via direct "Ultron" wake word, Hold Space push-to-talk, or typing.
  */
-export function transcriptStandbyHint(autoListen: boolean, wakeWord: boolean): string {
+export function transcriptStandbyHint(
+  autoListen: boolean,
+  wakeWord: boolean,
+  holdToTalk = true,
+): string {
   if (autoListen) {
-    return wakeWord
-      ? 'Hands-free is on — say “Ultron”, then speak. You can also press Space or type below.'
-      : 'Hands-free is on — speak anytime without pressing Space. You can also type below.';
+    if (wakeWord) {
+      return holdToTalk
+        ? 'Say “Ultron” anytime and he will listen — or hold Space to speak, or type below.'
+        : 'Say “Ultron” anytime and he will listen — or type below.';
+    }
+    return holdToTalk
+      ? 'Hands-free is on — speak anytime, hold Space, or type below.'
+      : 'Hands-free is on — speak anytime, or type below.';
   }
-  return 'Press Space, tap the core, or enable Hands-free to speak. You can also type below.';
+  return holdToTalk
+    ? 'Hold Space to speak, tap the core, or enable Hands-free. You can also type below.'
+    : 'Tap the core or enable Hands-free to speak. You can also type below.';
 }
